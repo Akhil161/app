@@ -144,8 +144,30 @@ async def create_reading(reading: ReadingCreate):
         raise HTTPException(status_code=400, detail=str(e))
 
 @api_router.get("/readings", response_model=List[ReadingResponse])
-async def get_readings():
-    readings = await db.readings.find().sort("reading_date", -1).to_list(1000)
+async def get_readings(
+    submeter_ids: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None
+):
+    query = {}
+    
+    # Filter by submeter IDs (comma-separated)
+    if submeter_ids:
+        ids_list = [id.strip() for id in submeter_ids.split(',')]
+        query['submeter_id'] = {'$in': ids_list}
+    
+    # Filter by date range
+    if start_date or end_date:
+        query['reading_date'] = {}
+        if start_date:
+            query['reading_date']['$gte'] = datetime.fromisoformat(start_date.replace('Z', '+00:00'))
+        if end_date:
+            # Add one day to include the end date
+            end_dt = datetime.fromisoformat(end_date.replace('Z', '+00:00'))
+            from datetime import timedelta
+            query['reading_date']['$lte'] = end_dt + timedelta(days=1)
+    
+    readings = await db.readings.find(query).sort("reading_date", -1).to_list(1000)
     return [ReadingResponse(id=str(r['_id']), **{k: v for k, v in r.items() if k != '_id'}) for r in readings]
 
 @api_router.get("/readings/submeter/{submeter_id}", response_model=List[ReadingResponse])
