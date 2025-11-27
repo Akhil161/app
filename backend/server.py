@@ -175,6 +175,28 @@ async def get_readings_by_submeter(submeter_id: str):
     readings = await db.readings.find({"submeter_id": submeter_id}).sort("reading_date", -1).to_list(1000)
     return [ReadingResponse(id=str(r['_id']), **{k: v for k, v in r.items() if k != '_id'}) for r in readings]
 
+@api_router.delete("/readings/{reading_id}")
+async def delete_reading(reading_id: str):
+    try:
+        result = await db.readings.delete_one({"_id": ObjectId(reading_id)})
+        if result.deleted_count == 0:
+            raise HTTPException(status_code=404, detail="Reading not found")
+        return {"message": "Reading deleted successfully"}
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+@api_router.post("/readings/bulk-delete")
+async def bulk_delete_readings(reading_ids: List[str]):
+    try:
+        object_ids = [ObjectId(id) for id in reading_ids]
+        result = await db.readings.delete_many({"_id": {"$in": object_ids}})
+        return {
+            "message": f"Successfully deleted {result.deleted_count} reading(s)",
+            "deleted_count": result.deleted_count
+        }
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
 
 # Stats Route
 @api_router.get("/stats", response_model=StatsResponse)
