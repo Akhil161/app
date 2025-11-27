@@ -1,4 +1,4 @@
-from fastapi import FastAPI, APIRouter
+from fastapi import FastAPI, APIRouter, HTTPException
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -6,9 +6,9 @@ import os
 import logging
 from pathlib import Path
 from pydantic import BaseModel, Field
-from typing import List
-import uuid
+from typing import List, Optional
 from datetime import datetime
+from bson import ObjectId
 
 
 ROOT_DIR = Path(__file__).parent
@@ -26,31 +26,167 @@ app = FastAPI()
 api_router = APIRouter(prefix="/api")
 
 
+# Helper function to convert ObjectId to string
+def serialize_doc(doc):
+    if doc and '_id' in doc:
+        doc['_id'] = str(doc['_id'])
+    return doc
+
+
 # Define Models
-class StatusCheck(BaseModel):
-    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    client_name: str
-    timestamp: datetime = Field(default_factory=datetime.utcnow)
+class Submeter(BaseModel):
+    name: str
+    description: Optional[str] = ""
+    is_active: bool = True
+    created_at: datetime = Field(default_factory=datetime.utcnow)
 
-class StatusCheckCreate(BaseModel):
-    client_name: str
+class SubmeterResponse(BaseModel):
+    id: str
+    name: str
+    description: Optional[str] = ""
+    is_active: bool
+    created_at: datetime
 
-# Add your routes to the router instead of directly to app
-@api_router.get("/")
-async def root():
-    return {"message": "Hello World"}
+class Reading(BaseModel):
+    submeter_id: str
+    submeter_name: str
+    old_reading: float
+    new_reading: float
+    rate: float
+    consumption: float
+    final_amount: float
+    reading_date: datetime = Field(default_factory=datetime.utcnow)
+    created_at: datetime = Field(default_factory=datetime.utcnow)
 
-@api_router.post("/status", response_model=StatusCheck)
-async def create_status_check(input: StatusCheckCreate):
-    status_dict = input.dict()
-    status_obj = StatusCheck(**status_dict)
-    _ = await db.status_checks.insert_one(status_obj.dict())
-    return status_obj
+class ReadingCreate(BaseModel):
+    submeter_id: str
+    old_reading: float
+    new_reading: float
+    rate: float
 
-@api_router.get("/status", response_model=List[StatusCheck])
-async def get_status_checks():
-    status_checks = await db.status_checks.find().to_list(1000)
-    return [StatusCheck(**status_check) for status_check in status_checks]
+class ReadingResponse(BaseModel):
+    id: str
+    submeter_id: str
+    submeter_name: str
+    old_reading: float
+    new_reading: float
+    rate: float
+    consumption: float
+    final_amount: float
+    reading_date: datetime
+    created_at: datetime
+
+class StatsResponse(BaseModel):
+    total_submeters: int
+    total_readings: int
+    total_consumption: float
+    total_amount: float
+    recent_readings: List[ReadingResponse]
+
+
+# Submeter Routes
+@api_router.post("/submeters", response_model=SubmeterResponse)
+async def create_submeter(submeter: Submeter):
+    submeter_dict = submeter.dict()
+    result = await db.submeters.insert_one(submeter_dict)
+    submeter_dict['id'] = str(result.inserted_id)
+    return SubmeterResponse(**submeter_dict)
+
+@api_router.get("/submeters", response_model=List[SubmeterResponse])
+async def get_submeters():
+    submeters = await db.submeters.find({"is_active": True}).to_list(1000)
+    return [SubmeterResponse(id=str(s['_id']), **{k: v for k, v in s.items() if k != '_id'}) for s in submeters]
+
+@api_router.delete("/submeters/{submeter_id}")
+async def delete_submeter(submeter_id: str):
+    try:
+        result = await db.submeters.update_one(
+            {"_id": ObjectId(submeter_id)},
+            {"$set": {"is_active": False}}
+        )
+        if result.modified_count == 0:
+            raise HTTPException(status_code=404, detail="Submeter not found")
+        return {"message": "Submeter deleted successfully"}
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+# Reading Routes
+@api_router.post("/readings", response_model=ReadingResponse)
+async def create_reading(reading: ReadingCreate):
+    # Get submeter details
+    try:
+        submeter = await db.submeters.find_one({"_id": ObjectId(reading.submeter_id)})
+        if not submeter:
+            raise HTTPException(status_code=404, detail="Submeter not found")
+        
+        # Calculate consumption and final amount
+        consumption = reading.new_reading - reading.old_reading
+        final_amount = consumption * reading.rate
+        
+        # Create reading document
+        reading_dict = {
+            "submeter_id": reading.submeter_id,
+            "submeter_name": submeter['name'],
+            "old_reading": reading.old_reading,
+            "new_reading": reading.new_reading,
+            "rate": reading.rate,
+            "consumption": consumption,
+            "final_amount": final_amount,
+            "reading_date": datetime.utcnow(),
+            "created_at": datetime.utcnow()
+        }
+        
+        result = await db.readings.insert_one(reading_dict)
+        reading_dict['id'] = str(result.inserted_id)
+        return ReadingResponse(**reading_dict)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+@api_router.get("/readings", response_model=List[ReadingResponse])
+async def get_readings():
+    readings = await db.readings.find().sort("reading_date", -1).to_list(1000)
+    return [ReadingResponse(id=str(r['_id']), **{k: v for k, v in r.items() if k != '_id'}) for r in readings]
+
+@api_router.get("/readings/submeter/{submeter_id}", response_model=List[ReadingResponse])
+async def get_readings_by_submeter(submeter_id: str):
+    readings = await db.readings.find({"submeter_id": submeter_id}).sort("reading_date", -1).to_list(1000)
+    return [ReadingResponse(id=str(r['_id']), **{k: v for k, v in r.items() if k != '_id'}) for r in readings]
+
+
+# Stats Route
+@api_router.get("/stats", response_model=StatsResponse)
+async def get_stats():
+    total_submeters = await db.submeters.count_documents({"is_active": True})
+    total_readings = await db.readings.count_documents({})
+    
+    # Calculate total consumption and amount
+    pipeline = [
+        {
+            "$group": {
+                "_id": None,
+                "total_consumption": {"$sum": "$consumption"},
+                "total_amount": {"$sum": "$final_amount"}
+            }
+        }
+    ]
+    
+    result = await db.readings.aggregate(pipeline).to_list(1)
+    total_consumption = result[0]['total_consumption'] if result else 0.0
+    total_amount = result[0]['total_amount'] if result else 0.0
+    
+    # Get recent readings
+    recent_readings = await db.readings.find().sort("reading_date", -1).limit(5).to_list(5)
+    recent_readings_list = [ReadingResponse(id=str(r['_id']), **{k: v for k, v in r.items() if k != '_id'}) for r in recent_readings]
+    
+    return StatsResponse(
+        total_submeters=total_submeters,
+        total_readings=total_readings,
+        total_consumption=total_consumption,
+        total_amount=total_amount,
+        recent_readings=recent_readings_list
+    )
+
 
 # Include the router in the main app
 app.include_router(api_router)
